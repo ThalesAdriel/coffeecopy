@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::rc::Rc;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,7 +20,7 @@ pub struct Entry {
     pub ts: u64,
     pub hash: u64,
     /// Copied text; for images, a label like "[Image 800x600]".
-    pub text: String,
+    pub text: Rc<String>,
 }
 
 pub struct History {
@@ -102,7 +103,7 @@ impl History {
                 break; // truncated record
             }
             let text = String::from_utf8_lossy(&data[p + 21..p + 21 + len]).into_owned();
-            all.push(Entry { kind, ts, hash, text });
+            all.push(Entry { kind, ts, hash, text: Rc::new(text) });
             p += 21 + len;
         }
         let total = all.len();
@@ -155,7 +156,7 @@ impl History {
         if let Some(bytes) = image {
             let _ = fs::write(image_path(hash), bytes);
         }
-        let e = Entry { kind, ts: now(), hash, text };
+        let e = Entry { kind, ts: now(), hash, text: Rc::new(text) };
         self.append(&e);
         self.known.insert(hash);
         self.entries.push(e);
@@ -177,15 +178,16 @@ impl History {
     /// Deletes everything except the hashes in `keep`. Returns how many items were removed.
     pub fn clear_except(&mut self, keep: &HashSet<u64>) -> usize {
         let before = self.entries.len();
-        let (kept, gone): (Vec<Entry>, Vec<Entry>) =
-            std::mem::take(&mut self.entries).into_iter().partition(|e| keep.contains(&e.hash));
-        for e in &gone {
+        self.entries.retain(|e| {
+            if keep.contains(&e.hash) {
+                return true;
+            }
+            self.known.remove(&e.hash);
             if e.kind == Kind::Image {
                 let _ = fs::remove_file(image_path(e.hash));
             }
-        }
-        self.entries = kept;
-        self.known = self.entries.iter().map(|e| e.hash).collect();
+            false
+        });
         self.rewrite();
         before - self.entries.len()
     }
@@ -233,7 +235,7 @@ mod tests {
         // Duplicate copy returns true and moves item to the top (end of entries)
         assert!(h.add(text_hash("old"), Kind::Text, "old".to_string(), None));
         assert_eq!(h.entries.len(), 3);
-        assert_eq!(h.entries.last().unwrap().text, "old");
+        assert_eq!(h.entries.last().unwrap().text.as_str(), "old");
 
         // Reload compacts duplicate records in history.bin
         let mut h = History::load();
@@ -241,7 +243,7 @@ mod tests {
 
         // Set timestamps to test cleanup keeping favorites
         for e in &mut h.entries {
-            e.ts = if e.text == "recent" { 5_000 } else { 100 };
+            e.ts = if e.text.as_str() == "recent" { 5_000 } else { 100 };
         }
         let keep: HashSet<u64> = [text_hash("old but favorite")].into_iter().collect();
         assert_eq!(h.count_older(1_000, &keep), 1);

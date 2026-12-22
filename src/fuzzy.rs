@@ -1,57 +1,37 @@
 //! Fuzzy search (subsequence matching with bonuses), fzf style.
 
-pub fn lower(s: &str) -> Vec<char> {
-    s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+fn fold(c: char) -> char {
+    if c.is_ascii() { c.to_ascii_lowercase() } else { c.to_lowercase().next().unwrap_or(c) }
 }
 
-/// `hay` and `needle` already lowercased. `None` = no match.
-pub fn score(hay: &[char], needle: &[char]) -> Option<i32> {
+pub fn lower(s: &str) -> Vec<char> {
+    s.chars().map(fold).collect()
+}
+
+/// Find the first match, then tighten and score it backwards without allocating.
+pub fn score(hay: &str, needle: &[char], limit: usize) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
     }
-    // 1) forward pass: find the end of the first match
-    let mut qi = 0;
+    let mut chars = hay.chars();
     let mut end = 0;
-    for (i, &c) in hay.iter().enumerate() {
-        if c == needle[qi] {
-            qi += 1;
-            if qi == needle.len() {
-                end = i;
-                break;
-            }
+    for &target in needle {
+        end += chars.by_ref().take(limit - end).position(|c| fold(c) == target)? + 1;
+    }
+    let mut rev = hay[..hay.len() - chars.as_str().len()].chars().rev().peekable();
+    let mut total = 0;
+    for (i, &target) in needle.iter().rev().enumerate() {
+        let gap = rev.by_ref().position(|c| fold(c) == target)?;
+        end -= gap + 1;
+        total += 16;
+        if !rev.peek().is_some_and(|&c| fold(c).is_alphanumeric()) {
+            total += 12;
+        }
+        if i > 0 {
+            total += if gap == 0 { 20 } else { -(gap.min(10) as i32) };
         }
     }
-    if qi < needle.len() {
-        return None;
-    }
-    // 2) backward pass: tighten the match to the shortest span
-    let mut pos = vec![0usize; needle.len()];
-    let mut qj = needle.len();
-    let mut i = end + 1;
-    while qj > 0 {
-        i -= 1;
-        if hay[i] == needle[qj - 1] {
-            qj -= 1;
-            pos[qj] = i;
-        }
-    }
-    // 3) scoring
-    let mut s = 0i32;
-    for (k, &p) in pos.iter().enumerate() {
-        s += 16;
-        if p == 0 || !hay[p - 1].is_alphanumeric() {
-            s += 12; // start of a word
-        }
-        if k > 0 {
-            if p == pos[k - 1] + 1 {
-                s += 20; // consecutivo
-            } else {
-                s -= ((p - pos[k - 1] - 1) as i32).min(10);
-            }
-        }
-    }
-    s -= (pos[0] as i32).min(30) / 2; // late start
-    Some(s)
+    Some(total - end.min(30) as i32 / 2)
 }
 
 #[cfg(test)]
@@ -59,7 +39,7 @@ mod tests {
     use super::*;
 
     fn sc(hay: &str, needle: &str) -> Option<i32> {
-        score(&lower(hay), &lower(needle))
+        score(hay, &lower(needle), usize::MAX)
     }
 
     #[test]
@@ -80,6 +60,14 @@ mod tests {
         assert!(sc("CoffeeCopy Clipboard", "cc").is_some());
         assert!(sc("Água Café", "água").is_some());
         assert_eq!(lower("ÁBC"), vec!['á', 'b', 'c']);
+    }
+
+    #[test]
+    fn unicode_limit_and_exact_scores() {
+        assert_eq!(score("🦀Ábc", &lower("ábc"), 3), None);
+        assert_eq!(score("🦀Ábc", &lower("ábc"), 4), Some(100));
+        assert_eq!(sc("a________abc", "abc"), Some(96));
+        assert_eq!(sc("a------------b", "ab"), Some(46));
     }
 
     #[test]

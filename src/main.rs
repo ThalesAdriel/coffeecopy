@@ -6,6 +6,7 @@ mod i18n;
 mod settings;
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::ffi::c_void;
@@ -239,7 +240,7 @@ thread_local! {
     /// State of the list we draw ourselves (selection, smooth scrolling)
     static LST: RefCell<ListSt> = RefCell::new(ListSt::new());
     /// Bytes of the image shown in the preview panel (avoids reading the disk on every frame)
-    static IMG_CACHE: RefCell<Option<(u64, Vec<u8>)>> = RefCell::new(None);
+    static IMG_CACHE: RefCell<Option<(u64, Rc<Vec<u8>>)>> = RefCell::new(None);
     /// (DC, bitmap) of the drawing buffer, reused between frames
     static MEMBUF: std::cell::Cell<(isize, isize)> = std::cell::Cell::new((0, 0));
 }
@@ -822,7 +823,6 @@ unsafe fn run_cleanup() {
 
 unsafe fn refilter() {
     let only_favs = TAB.load(Relaxed) == 1;
-    let favs = FAVS.with(|f| f.borrow().clone());
     let terms: Vec<Vec<char>> = edit_text().split_whitespace().map(fuzzy::lower).collect();
     let kind_filter = FILTER_KIND.load(Relaxed);
     let since = if FILTER_TODAY.load(Relaxed) { Some(local_midnight()) } else { None };
@@ -832,7 +832,7 @@ unsafe fn refilter() {
         let mut scored: Vec<(i32, usize)> = Vec::new();
         for i in (0..hs.entries.len()).rev() {
             let e = &hs.entries[i];
-            if only_favs && !favs.contains(&e.hash) {
+            if only_favs && !is_fav(e.hash) {
                 continue;
             }
             if (kind_filter == 1 && e.kind != Kind::Text) || (kind_filter == 2 && e.kind != Kind::Image) {
@@ -848,25 +848,20 @@ unsafe fn refilter() {
                 }
                 continue;
             }
-            let hay = fuzzy::lower(&e.text.chars().take(SEARCH_CHARS).collect::<String>());
-            let mut total = 0;
-            let mut ok = true;
-            for t in &terms {
-                match fuzzy::score(&hay, t) {
-                    Some(s) => total += s,
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok {
+            let score: Option<i32> = terms.iter().map(|t| fuzzy::score(&e.text, t, SEARCH_CHARS)).sum();
+            if let Some(total) = score {
                 scored.push((total, i));
             }
         }
-        // stable: ties stay in recency order (newest first)
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
-        scored.truncate(MAX_RESULTS);
+        // Higher entry indices are newer and win ties.
+        if !terms.is_empty() {
+            let best_first = |a: &(i32, usize), b: &(i32, usize)| b.cmp(a);
+            if scored.len() > MAX_RESULTS {
+                scored.select_nth_unstable_by(MAX_RESULTS, best_first);
+                scored.truncate(MAX_RESULTS);
+            }
+            scored.sort_unstable_by(best_first);
+        }
         scored.iter().map(|x| x.1).collect::<Vec<usize>>()
     });
 
@@ -1512,10 +1507,10 @@ unsafe fn release_stuck_win() {
     if HOOK.load(Relaxed) == 0 {
         return;
     }
-    if !LWIN_DOWN.load(Relaxed) && win_is_down(VK_LWIN) {
+    if !LWIN_DOWN.load(Relaxed) && key_is_down(VK_LWIN) {
         send_win_up(VK_LWIN);
     }
-    if !RWIN_DOWN.load(Relaxed) && win_is_down(VK_RWIN) {
+    if !RWIN_DOWN.load(Relaxed) && key_is_down(VK_RWIN) {
         send_win_up(VK_RWIN);
     }
 }
@@ -1559,7 +1554,7 @@ unsafe fn choose() {
         std::thread::sleep(Duration::from_millis(120));
         for _ in 0..80 {
             release_stuck_win();
-            if !win_is_down(VK_LWIN) && !win_is_down(VK_RWIN) {
+            if !key_is_down(VK_LWIN) && !key_is_down(VK_RWIN) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1567,11 +1562,11 @@ unsafe fn choose() {
         // Final safety guard: never fire Ctrl+V while Windows still considers Win held
         // (Win+Ctrl+V opens the Windows 11 Sound output flyout).
         let mut forced = false;
-        if win_is_down(VK_LWIN) {
+        if key_is_down(VK_LWIN) {
             send_win_up(VK_LWIN);
             forced = true;
         }
-        if win_is_down(VK_RWIN) {
+        if key_is_down(VK_RWIN) {
             send_win_up(VK_RWIN);
             forced = true;
         }
@@ -1947,6 +1942,23 @@ unsafe fn aa_fill(hdc: HDC, color: u32, draw: impl FnOnce(*mut GpGraphics, *mut 
     set_xform(hdc);
 }
 
+unsafe fn fill_round_path(g: *mut GpGraphics, br: *mut GpBrush, x: f32, y: f32, w: f32, hh: f32, d: f32) {
+    if d < 1.0 {
+        // radius 0: a plain rectangle (zero-size arcs break the GDI+ path)
+        GdipFillRectangle(g, br, x, y, w, hh);
+        return;
+    }
+    let mut p: *mut GpPath = null_mut();
+    GdipCreatePath(FillModeAlternate, &mut p);
+    GdipAddPathArc(p, x, y, d, d, 180.0, 90.0);
+    GdipAddPathArc(p, x + w - d, y, d, d, 270.0, 90.0);
+    GdipAddPathArc(p, x + w - d, y + hh - d, d, d, 0.0, 90.0);
+    GdipAddPathArc(p, x, y + hh - d, d, d, 90.0, 90.0);
+    GdipClosePathFigure(p);
+    GdipFillPath(g, br, p);
+    GdipDeletePath(p);
+}
+
 unsafe fn rrect(hdc: HDC, r: &RECT, rad: i32, color: u32) {
     // 10 and 12 are the "card corners" (panels, buttons, highlight): they follow the setting.
     // The others (switches, tracks, scrollbar) are pills and do not change.
@@ -1961,20 +1973,7 @@ unsafe fn rrect(hdc: HDC, r: &RECT, rad: i32, color: u32) {
         let w = (r.right + 1 - r.left) as f32 * s;
         let hh = (r.bottom + 1 - r.top) as f32 * s;
         let d = (rad as f32 * s).min(w).min(hh);
-        if d < 1.0 {
-            // radius 0: a plain rectangle (zero-size arcs break the GDI+ path)
-            GdipFillRectangle(g, br, x, y, w, hh);
-            return;
-        }
-        let mut p: *mut GpPath = null_mut();
-        GdipCreatePath(FillModeAlternate, &mut p);
-        GdipAddPathArc(p, x, y, d, d, 180.0, 90.0);
-        GdipAddPathArc(p, x + w - d, y, d, d, 270.0, 90.0);
-        GdipAddPathArc(p, x + w - d, y + hh - d, d, d, 0.0, 90.0);
-        GdipAddPathArc(p, x, y + hh - d, d, d, 90.0, 90.0);
-        GdipClosePathFigure(p);
-        GdipFillPath(g, br, p);
-        GdipDeletePath(p);
+        fill_round_path(g, br, x, y, w, hh, d);
     });
 }
 
@@ -2163,7 +2162,7 @@ unsafe fn draw_preview(hdc: HDC, t: &Theme, bars: bool, content: bool) {
             IMG_CACHE.with(|c| {
                 let mut c = c.borrow_mut();
                 if c.as_ref().map(|x| x.0) != Some(e.hash) {
-                    *c = std::fs::read(history::image_path(e.hash)).ok().map(|b| (e.hash, b));
+                    *c = std::fs::read(history::image_path(e.hash)).ok().map(|b| (e.hash, Rc::new(b)));
                 }
             });
             let cache = IMG_CACHE.with(|c| c.borrow().as_ref().map(|x| x.1.clone()));
@@ -3033,16 +3032,32 @@ unsafe fn send_win_up(win_vk: u16) {
     SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
 }
 
-fn win_is_down(vk: u16) -> bool {
+fn key_is_down(vk: u16) -> bool {
     unsafe { GetAsyncKeyState(vk as i32) < 0 }
+}
+
+// A missed key-up must not turn a later plain V into Win+V. Only a new
+// physical key-down may set the flag again, never the Windows state alone.
+fn confirmed_win(physical: &AtomicBool, system_down: bool) -> bool {
+    if !system_down {
+        physical.store(false, Relaxed);
+        return false;
+    }
+    physical.load(Relaxed)
+}
+
+fn win_v_pressed(left: bool, right: bool, other_mods: bool) -> bool {
+    (left || right) && !other_mods
 }
 
 /// Safety net, every 250 ms on the hook thread: a Windows key that the system thinks is held while
 /// no physical press is in progress is stuck; release it.
 static STUCK_TICKS: AtomicU32 = AtomicU32::new(0);
 unsafe fn win_watchdog() {
-    let l_stuck = win_is_down(VK_LWIN) && !LWIN_DOWN.load(Relaxed);
-    let r_stuck = win_is_down(VK_RWIN) && !RWIN_DOWN.load(Relaxed);
+    let left = key_is_down(VK_LWIN);
+    let right = key_is_down(VK_RWIN);
+    let l_stuck = !confirmed_win(&LWIN_DOWN, left) && left;
+    let r_stuck = !confirmed_win(&RWIN_DOWN, right) && right;
     if l_stuck || r_stuck {
         if STUCK_TICKS.fetch_add(1, Relaxed) >= 1 {
             STUCK_TICKS.store(0, Relaxed);
@@ -3080,10 +3095,10 @@ unsafe extern "system" fn ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
         }
         if !injected && k.vkCode == VK_V as u32 {
             if is_down {
-                let down = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
-                let win = LWIN_DOWN.load(Relaxed) || RWIN_DOWN.load(Relaxed) || down(VK_LWIN) || down(VK_RWIN);
-                let others = down(VK_CONTROL) || down(VK_SHIFT) || down(VK_MENU);
-                if win && !others {
+                let left = confirmed_win(&LWIN_DOWN, key_is_down(VK_LWIN));
+                let right = confirmed_win(&RWIN_DOWN, key_is_down(VK_RWIN));
+                let others = key_is_down(VK_CONTROL) || key_is_down(VK_SHIFT) || key_is_down(VK_MENU);
+                if win_v_pressed(left, right, others) {
                     if !WINV_SWALLOW.swap(true, Relaxed) {
                         WINV_USED.store(true, Relaxed);
                         send_dummy_key();
@@ -3269,16 +3284,7 @@ unsafe fn show_menu(hwnd: HWND) {
 unsafe fn gp_fill_rr(g: *mut GpGraphics, x: f32, y: f32, w: f32, hh: f32, r: f32, argb: u32) {
     let mut br: *mut GpSolidFill = null_mut();
     GdipCreateSolidFill(argb, &mut br);
-    let d = (r * 2.0).min(w).min(hh);
-    let mut p: *mut GpPath = null_mut();
-    GdipCreatePath(FillModeAlternate, &mut p);
-    GdipAddPathArc(p, x, y, d, d, 180.0, 90.0);
-    GdipAddPathArc(p, x + w - d, y, d, d, 270.0, 90.0);
-    GdipAddPathArc(p, x + w - d, y + hh - d, d, d, 0.0, 90.0);
-    GdipAddPathArc(p, x, y + hh - d, d, d, 90.0, 90.0);
-    GdipClosePathFigure(p);
-    GdipFillPath(g, br as *mut GpBrush, p);
-    GdipDeletePath(p);
+    fill_round_path(g, br as _, x, y, w, hh, (r * 2.0).min(w).min(hh));
     GdipDeleteBrush(br as *mut GpBrush);
 }
 
@@ -4110,6 +4116,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_v_after_missed_win_release_stays_in_the_editor() {
+        let left = AtomicBool::new(true);
+        let right = AtomicBool::new(false);
+        assert!(!win_v_pressed(confirmed_win(&left, false), confirmed_win(&right, false), false));
+        assert!(!left.load(Relaxed));
+        assert!(!confirmed_win(&left, true));
+    }
+
+    #[test]
+    fn win_v_requires_the_same_key_and_no_extra_modifier() {
+        let left = AtomicBool::new(true);
+        let right = AtomicBool::new(false);
+        assert!(win_v_pressed(confirmed_win(&left, true), false, false));
+        assert!(!win_v_pressed(confirmed_win(&left, false), confirmed_win(&right, true), false));
+        right.store(true, Relaxed);
+        assert!(win_v_pressed(false, confirmed_win(&right, true), false));
+        assert!(!win_v_pressed(false, confirmed_win(&right, true), true));
+    }
 
     #[test]
     fn all_embedded_sounds_decode_to_valid_pcm_wav() {
