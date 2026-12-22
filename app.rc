@@ -1,1 +1,2 @@
 1 ICON "assets/coffeecopy.ico"
+#include "version.rc"

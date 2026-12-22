@@ -1,0 +1,20 @@
+1 VERSIONINFO
+FILEVERSION 0,2,1,2
+PRODUCTVERSION 0,2,1,2
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "ProductName", "CoffeeCopy"
+            VALUE "ProductVersion", "0.2.1b"
+            VALUE "FileVersion", "0.2.1b"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

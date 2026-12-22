@@ -116,10 +116,11 @@ fn install(args: &[String]) {
     if !no_int {
         create_shortcut(&start_menu_link(), &exe, &dir);
 
-        let version = env!("CARGO_PKG_VERSION");
+        // Cargo stores the letter suffix as SemVer build metadata.
+        let version = env!("CARGO_PKG_VERSION").replace('+', "");
         let unin = format!("\"{}\" --uninstall", dir.join("uninstall.exe").display());
         reg_add(UNINSTALL_KEY, "DisplayName", "REG_SZ", APP);
-        reg_add(UNINSTALL_KEY, "DisplayVersion", "REG_SZ", version);
+        reg_add(UNINSTALL_KEY, "DisplayVersion", "REG_SZ", &version);
         reg_add(UNINSTALL_KEY, "Publisher", "REG_SZ", APP);
         reg_add(UNINSTALL_KEY, "InstallLocation", "REG_SZ", &dir.display().to_string());
         reg_add(UNINSTALL_KEY, "DisplayIcon", "REG_SZ", &exe.display().to_string());
