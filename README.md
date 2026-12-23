@@ -113,7 +113,7 @@ Because I think it sounds cool, even though it doesn't make that much sense.
 
 The installer is not code-signed, so Windows SmartScreen may warn you the first time: click **More info → Run anyway**.
 
-Silent install: `CoffeeCopy-Setup.exe --silent`. Uninstall from Windows Settings → Apps, or run `uninstall.exe` in the install folder.
+Silent install: `CoffeeCopy-Setup.exe --silent`. Uninstall from Windows Settings → Apps, or run `uninstall.exe` in the install folder (`--silent` also works). It only removes its own files: anything else you put in that folder is kept.
 
 ## Build from source
 
@@ -132,7 +132,7 @@ cd installer
 cargo build --release
 ```
 
-Run the unit tests with `cargo test`.
+Run the unit tests with `cargo test`. In `installer`, `cargo test -- --include-ignored` also installs and uninstalls for real: it closes CoffeeCopy and removes its registry entries.
 
 ## Demo mode
 

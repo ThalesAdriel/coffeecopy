@@ -113,7 +113,7 @@ Porque eu acho que o nome fica irado, mesmo que não faça tanto sentido.
 
 O instalador não é assinado digitalmente, então o Windows SmartScreen pode avisar na primeira vez: clique em **Mais informações → Executar assim mesmo**.
 
-Instalação silenciosa: `CoffeeCopy-Setup.exe --silent`. Para desinstalar, use Configurações do Windows → Aplicativos, ou rode o `uninstall.exe` na pasta de instalação.
+Instalação silenciosa: `CoffeeCopy-Setup.exe --silent`. Para desinstalar, use Configurações do Windows → Aplicativos, ou rode o `uninstall.exe` na pasta de instalação (`--silent` também funciona). Ele só remove os próprios arquivos: o que mais você tiver colocado nessa pasta é mantido.
 
 ## Compilar do código-fonte
 
@@ -132,7 +132,7 @@ cd installer
 cargo build --release
 ```
 
-Rode os testes unitários com `cargo test`.
+Rode os testes unitários com `cargo test`. Em `installer`, `cargo test -- --include-ignored` também instala e desinstala de verdade: fecha o CoffeeCopy e remove as entradas dele no registro.
 
 ## Modo demonstração
 
