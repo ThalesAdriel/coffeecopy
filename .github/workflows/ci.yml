@@ -1,0 +1,131 @@
+name: CI
+
+# Every push to main and every pull request is tested and built.
+# A version tag (v0.2.2) on main also publishes the release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Cargo writes a letter suffix as build metadata: 0.2.1+b is released as v0.2.1b
+          version() { sed -n 's/^version = "\(.*\)"/\1/p' "$1" | head -1 | tr -d '+\r'; }
+          app=$(version Cargo.toml)
+          setup=$(version installer/Cargo.toml)
+          rc=$(sed -n 's/.*"ProductVersion", "\(.*\)".*/\1/p' version.rc | tr -d '\r')
+          echo "app $app, installer $setup, version.rc $rc"
+          if [ "$app" != "$setup" ] || [ "$app" != "$rc" ]; then
+            echo "::error::Cargo.toml, installer/Cargo.toml and version.rc have different versions"
+            exit 1
+          fi
+          if [ "$REF_TYPE" = tag ]; then
+            if [ "$TAG" != "v$app" ]; then
+              echo "::error::Tag $TAG does not match version $app"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor HEAD origin/main; then
+              echo "::error::Tag $TAG is not on main"
+              exit 1
+            fi
+          fi
+          echo "VERSION=$app" >> "$GITHUB_ENV"
+
+      - name: Set up Rust and MinGW
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc -vV
+          windres --version | head -1
+
+      - name: Test
+        # the ignored tests replace the clipboard, which is fine here
+        run: cargo test --locked -- --include-ignored
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+
+      - name: Build app
+        run: cargo build --release --locked
+
+      - name: Build installer
+        working-directory: installer
+        run: cargo build --release --locked
+
+      - name: Check installer
+        shell: pwsh
+        run: |
+          $setup = "installer/target/release/coffeecopy-setup.exe"
+          $app = "target/release/coffeecopy.exe"
+          foreach ($exe in $setup, $app) {
+            $found = (Get-Item $exe).VersionInfo.ProductVersion
+            if ($found -ne $env:VERSION) { throw "$exe has version '$found', expected '$env:VERSION'" }
+          }
+          $dir = Join-Path $env:RUNNER_TEMP "CoffeeCopy"
+          $p = Start-Process $setup -ArgumentList "--silent", "--no-integration", "--dir", "`"$dir`"" -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "The installer did not finish" }
+          if ((Get-FileHash "$dir/coffeecopy.exe").Hash -ne (Get-FileHash $app).Hash) {
+            throw "The installed app is not the one that was built"
+          }
+          if (-not (Test-Path "$dir/uninstall.exe")) { throw "uninstall.exe is missing" }
+
+      - name: Package
+        run: |
+          mkdir dist
+          cp installer/target/release/coffeecopy-setup.exe dist/CoffeeCopy-Setup.exe
+          cd dist
+          sha256sum --text CoffeeCopy-Setup.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CoffeeCopy
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: CoffeeCopy
+          path: dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$TAG" CoffeeCopy-Setup.exe SHA256SUMS.txt --verify-tag --title "$TAG" --generate-notes
