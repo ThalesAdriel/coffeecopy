@@ -32,7 +32,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Registry::*;
-use windows_sys::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -318,7 +319,10 @@ thread_local! {
     /// Start of the tab transition (None = stopped)
     static TAB_ANIM: RefCell<Option<Instant>> = RefCell::new(None);
 }
+/// Window that gets the paste (0 = none)
 static PREV: AtomicIsize = AtomicIsize::new(0);
+/// Last foreground window of another app, see `track_foreground`
+static LAST_APP: AtomicIsize = AtomicIsize::new(0);
 static FONT: AtomicIsize = AtomicIsize::new(0);
 static FONT_S: AtomicIsize = AtomicIsize::new(0);
 static FONT_B: AtomicIsize = AtomicIsize::new(0);
@@ -1331,6 +1335,46 @@ unsafe fn force_foreground(hwnd: HWND) {
     }
 }
 
+/// Taskbar and tray windows: they take the focus when the tray icon is clicked, but the user
+/// was working in the window before them.
+fn is_shell_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "XamlExplorerHostIslandWindow"
+    )
+}
+
+/// true if a paste can go to this window: it belongs to another app and is not the taskbar.
+unsafe fn is_paste_target(hwnd: HWND) -> bool {
+    if hwnd.is_null() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return false;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == GetCurrentProcessId() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    !is_shell_class(&String::from_utf16_lossy(&buf[..n.max(0) as usize]))
+}
+
+/// Remembers the last app window that had the focus, so opening from the tray still pastes there.
+unsafe extern "system" fn track_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if is_paste_target(hwnd) {
+        set(&LAST_APP, hwnd);
+    }
+}
+
+/// The window to paste into: the current one or, if that is the taskbar or our own, the last app used.
+unsafe fn paste_target(current: HWND) -> HWND {
+    [current, h(&LAST_APP)].into_iter().find(|&w| is_paste_target(w)).unwrap_or(null_mut())
+}
+
 /// Works out where the window opens (on the monitor under the cursor), per the setting.
 unsafe fn compute_pos() {
     let mut pt = POINT { x: 0, y: 0 };
@@ -1378,7 +1422,7 @@ unsafe fn show_ui_tab(tab: usize, toggle: bool) {
         return;
     }
     if !visible {
-        set(&PREV, GetForegroundWindow());
+        set(&PREV, paste_target(GetForegroundWindow()));
         compute_pos();
         place_window(1.0);
         if settings().blur {
@@ -1538,7 +1582,8 @@ unsafe fn choose() {
     if !prev.is_null() {
         SetForegroundWindow(prev);
     }
-    if s.paste_on_select {
+    // with no window to paste into, the item just stays on the clipboard
+    if s.paste_on_select && !prev.is_null() {
         std::thread::sleep(Duration::from_millis(120));
         for _ in 0..80 {
             release_stuck_win();
@@ -4073,6 +4118,11 @@ fn main() {
         let hotkey_ok = register_hotkey();
         apply_winv();
         AddClipboardFormatListener(hwnd);
+        set(&LAST_APP, paste_target(GetForegroundWindow()));
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, null_mut(), Some(track_foreground), 0, 0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
         tray(hwnd, NIM_ADD);
         if !hotkey_ok {
             warn_hotkey(hwnd);
@@ -4110,6 +4160,124 @@ mod tests {
         right.store(true, Relaxed);
         assert!(win_v_pressed(false, confirmed_win(&right, true), false));
         assert!(!win_v_pressed(false, confirmed_win(&right, true), true));
+    }
+
+    #[test]
+    fn the_taskbar_is_never_a_paste_target() {
+        assert!(is_shell_class("Shell_TrayWnd"));
+        assert!(is_shell_class("TopLevelWindowForOverflowXamlIsland"));
+        assert!(!is_shell_class("Notepad"));
+        assert!(!is_shell_class("CabinetWClass")); // File Explorer
+    }
+
+    #[cfg(windows)]
+    unsafe fn test_window(class: &str, title: &str) -> HWND {
+        let hinst = GetModuleHandleW(null());
+        let class = wide(class);
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(DefWindowProcW);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        let w = CreateWindowExW(
+            WS_EX_TOOLWINDOW, class.as_ptr(), wide(title).as_ptr(), WS_POPUP | WS_VISIBLE, 0, 0, 10, 10,
+            null_mut(), null_mut(), hinst, null(),
+        );
+        assert!(!w.is_null());
+        w
+    }
+
+    /// Not a test by itself: the "other app" that the next test starts.
+    #[cfg(windows)]
+    #[test]
+    fn helper_other_app() {
+        let Ok(id) = std::env::var("COFFEECOPY_TEST_APP") else { return };
+        unsafe {
+            test_window("CoffeeCopyTestApp", &format!("app {id}"));
+            test_window("NotifyIconOverflowWindow", &format!("shell {id}"));
+            SetTimer(null_mut(), 0, 20_000, None); // never outlives the test for long
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 && msg.message != WM_TIMER {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    /// Opening from the tray puts the taskbar or our own window in front: the paste must still go
+    /// to the app used before. Uses real windows of another process.
+    #[cfg(windows)]
+    #[test]
+    fn paste_goes_to_the_last_app_when_opened_from_the_tray() {
+        struct Kill(std::process::Child);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let id = std::process::id().to_string();
+        let mut child = Kill(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::helper_other_app"])
+                .env("COFFEECOPY_TEST_APP", &id)
+                .spawn()
+                .unwrap(),
+        );
+        unsafe {
+            let find = |title: String| {
+                for _ in 0..500 {
+                    let w = FindWindowW(null(), wide(&title).as_ptr());
+                    if !w.is_null() && IsWindowVisible(w) != 0 {
+                        return w;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                panic!("window not found: {title}");
+            };
+            let (app, shell) = (find(format!("app {id}")), find(format!("shell {id}")));
+            let own = test_window("CoffeeCopyTestOwn", "own");
+            let focus = |w: HWND| track_foreground(null_mut(), EVENT_SYSTEM_FOREGROUND, w, 0, 0, 0, 0);
+
+            assert_eq!(paste_target(own), null_mut()); // no app used yet
+            assert_eq!(paste_target(app), app); // global shortcut
+            focus(app);
+            focus(shell); // the click on the tray...
+            focus(own); // ...and its menu
+            assert_eq!(paste_target(shell), app);
+            assert_eq!(paste_target(own), app);
+            assert_eq!(paste_target(null_mut()), app);
+
+            // the app was closed meanwhile: nowhere to paste
+            child.0.kill().unwrap();
+            child.0.wait().unwrap();
+            for _ in 0..250 {
+                if IsWindow(app) == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(paste_target(own), null_mut());
+            DestroyWindow(own);
+        }
+    }
+
+    /// Through the real clipboard, as another program would do it.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "replaces the content of the clipboard"]
+    fn malformed_clipboard_images_are_ignored() {
+        unsafe {
+            let own = test_window("CoffeeCopyTestClip", "clip");
+            set(&MAIN, own);
+            let good = mock_dib(20, 10);
+            assert!(set_clipboard(CF_DIB, &good));
+            assert!(matches!(read_clipboard(own), Some(Clip::Image(b)) if b.starts_with(&good)));
+            let mut bad = good.clone();
+            bad[4..8].copy_from_slice(&30_000i32.to_le_bytes()); // announces far more pixels
+            assert!(set_clipboard(CF_DIB, &bad));
+            assert!(read_clipboard(own).is_none());
+            DestroyWindow(own);
+        }
     }
 
     #[test]
