@@ -85,4 +85,46 @@ mod tests {
         b[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse(&b).is_none());
     }
+
+    #[test]
+    fn a_bitmap_cut_at_any_point_is_rejected() {
+        for (w, h, bpp, comp, body) in [(5, 4, 1, 0, 8 + 16), (3, 2, 24, 0, 24), (2, -2, 32, 3, 12 + 16), (3, 2, 16, 6, 16 + 16)] {
+            let b = dib(w, h, bpp, comp, 0, body);
+            assert!(parse(&b).is_some(), "{w}x{h} {bpp} bpp");
+            for cut in 0..b.len() {
+                assert!(parse(&b[..cut]).is_none(), "{w}x{h} {bpp} bpp cut at {cut}");
+            }
+        }
+    }
+
+    /// 200 thousand random headers: never a panic, and never pixels outside the buffer.
+    #[test]
+    fn random_headers_never_reach_outside_the_buffer() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut accepted = 0;
+        for _ in 0..200_000 {
+            let bpp = [1, 4, 8, 16, 24, 32, 0, 65535][next(8) as usize];
+            let (w, h) = (next(40) as i32 - 4, next(40) as i32 - 20);
+            let used = if next(8) == 0 { next(1 << 32) as u32 } else { next(4) as u32 };
+            let mut b = dib(w, h, bpp, next(8) as u32, used, next(4000) as usize);
+            if next(4) == 0 {
+                let at = next(10) as usize * 4;
+                b[at..at + 4].copy_from_slice(&(next(1 << 32) as u32).to_le_bytes());
+            }
+            if let Some(d) = parse(&b) {
+                accepted += 1;
+                let bits = u16::from_le_bytes([b[14], b[15]]) as u128;
+                let row = (d.width as u128 * bits).next_multiple_of(32) / 8;
+                assert!(d.width > 0 && d.height > 0 && d.offset >= 40);
+                assert!(d.offset as u128 + row * d.height as u128 <= b.len() as u128);
+            }
+        }
+        assert!(accepted > 1_000, "only {accepted} accepted: the test is not exercising anything");
+    }
 }
