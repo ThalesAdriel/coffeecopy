@@ -105,6 +105,8 @@ const CF_DIB: u32 = 8;
 
 // Global shortcut: remappable, see register_hotkey().
 const WM_TRAY: u32 = WM_APP + 1;
+/// Message Explorer sends to every window when the taskbar is (re)created (0 = not registered).
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 const EM_SETSEL: u32 = 0x00B1;
 const ID_OPEN: usize = 4;
 const ID_SETTINGS: usize = 5;
@@ -3393,6 +3395,8 @@ unsafe fn tray(hwnd: HWND, msg: u32) {
     for (i, c) in wide(&tip).iter().take(127).enumerate() {
         nid.szTip[i] = *c;
     }
+    #[cfg(test)]
+    tests::TRAY_CALLS.with(|c| c.borrow_mut().push(msg));
     Shell_NotifyIconW(msg, &nid);
     // the shell keeps its own copy of the icon: free ours (otherwise every refresh leaks one)
     if !nid.hIcon.is_null() {
@@ -3427,6 +3431,11 @@ unsafe fn warn_hotkey(hwnd: HWND) {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        // Explorer restarted (or started after us): the new taskbar does not have our icon
+        m if m != 0 && m == TASKBAR_CREATED.load(Relaxed) => {
+            tray(hwnd, NIM_ADD);
+            0
+        }
         WM_CLIPBOARDUPDATE => {
             // Wait for the source app to finish writing (and merge bursts of events).
             SetTimer(hwnd, 1, 40, None);
@@ -4117,6 +4126,7 @@ fn main() {
         std::thread::spawn(frame_thread);
         let hotkey_ok = register_hotkey();
         apply_winv();
+        TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Relaxed);
         AddClipboardFormatListener(hwnd);
         set(&LAST_APP, paste_target(GetForegroundWindow()));
         SetWinEventHook(
@@ -4141,6 +4151,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Messages sent to the tray by the current test
+        pub static TRAY_CALLS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    }
 
     #[test]
     fn plain_v_after_missed_win_release_stays_in_the_editor() {
@@ -4258,6 +4273,28 @@ mod tests {
             }
             assert_eq!(paste_target(own), null_mut());
             DestroyWindow(own);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_tray_icon_comes_back_when_explorer_restarts() {
+        unsafe {
+            let w = test_window("CoffeeCopyTestTray", "tray");
+            SetWindowLongPtrW(w, GWLP_WNDPROC, wnd_proc as *const () as isize);
+            let calls = || TRAY_CALLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+            // before the message is registered, WM_NULL (0) must not be taken for it
+            SendMessageW(w, WM_NULL, 0, 0);
+            assert!(calls().is_empty());
+            let created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+            TASKBAR_CREATED.store(created, Relaxed);
+            SendMessageW(w, created, 0, 0);
+            assert_eq!(calls(), [NIM_ADD]);
+            SendMessageW(w, WM_NULL, 0, 0);
+            assert!(calls().is_empty());
+            SetWindowLongPtrW(w, GWLP_WNDPROC, DefWindowProcW as *const () as isize);
+            tray(w, NIM_DELETE);
+            DestroyWindow(w);
         }
     }
 
