@@ -4,9 +4,10 @@
 use std::collections::HashSet;
 use std::fs;
 use std::rc::Rc;
-use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::storage;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -27,6 +28,9 @@ pub struct History {
     /// Oldest first, most recently used last.
     pub entries: Vec<Entry>,
     known: HashSet<u64>,
+    /// false when `history.bin` exists but could not be read: it must not be rewritten then,
+    /// or everything in it would be lost.
+    loaded: bool,
 }
 
 /// FNV-1a 64-bit: stable across runs and Rust versions.
@@ -85,76 +89,111 @@ fn encode(e: &Entry) -> Vec<u8> {
     v
 }
 
+/// Decodes the records. The flag is true if the file ended in a truncated one.
+fn decode(data: &[u8]) -> (Vec<Entry>, bool) {
+    let mut all: Vec<Entry> = Vec::new();
+    let mut p = 0usize;
+    while p + 21 <= data.len() {
+        let kind = if data[p] == 1 { Kind::Image } else { Kind::Text };
+        let ts = u64::from_le_bytes(data[p + 1..p + 9].try_into().unwrap());
+        let hash = u64::from_le_bytes(data[p + 9..p + 17].try_into().unwrap());
+        let len = u32::from_le_bytes(data[p + 17..p + 21].try_into().unwrap()) as usize;
+        if p + 21 + len > data.len() {
+            break; // truncated record
+        }
+        let text = String::from_utf8_lossy(&data[p + 21..p + 21 + len]).into_owned();
+        all.push(Entry { kind, ts, hash, text: Rc::new(text) });
+        p += 21 + len;
+    }
+    (all, p < data.len())
+}
+
+/// Writes an image through a temporary file, so a failed write never leaves half an image.
+fn write_image(hash: u64, bytes: &[u8]) -> bool {
+    let path = image_path(hash);
+    let tmp = path.with_extension("tmp");
+    let _ = fs::create_dir_all(data_dir().join("img"));
+    let ok = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, &path)).is_ok();
+    if !ok {
+        let _ = fs::remove_file(&tmp);
+    }
+    ok
+}
+
 impl History {
     pub fn load() -> Self {
         let dir = data_dir();
         let _ = fs::create_dir_all(dir.join("img"));
-        let path = dir.join("history.bin");
-        let data = fs::read(&path).unwrap_or_default();
-
-        let mut all: Vec<Entry> = Vec::new();
-        let mut p = 0usize;
-        while p + 21 <= data.len() {
-            let kind = if data[p] == 1 { Kind::Image } else { Kind::Text };
-            let ts = u64::from_le_bytes(data[p + 1..p + 9].try_into().unwrap());
-            let hash = u64::from_le_bytes(data[p + 9..p + 17].try_into().unwrap());
-            let len = u32::from_le_bytes(data[p + 17..p + 21].try_into().unwrap()) as usize;
-            if p + 21 + len > data.len() {
-                break; // truncated record
-            }
-            let text = String::from_utf8_lossy(&data[p + 21..p + 21 + len]).into_owned();
-            all.push(Entry { kind, ts, hash, text: Rc::new(text) });
-            p += 21 + len;
-        }
-        let total = all.len();
-
-        // Keep only the last occurrence of each hash (the most recent one).
-        let mut seen = HashSet::new();
-        let mut entries: Vec<Entry> = Vec::new();
-        for e in all.into_iter().rev() {
-            if seen.insert(e.hash) {
-                entries.push(e);
-            }
-        }
-        entries.reverse();
-
-        let h = History { entries, known: seen };
-        if total > h.entries.len() || p < data.len() {
-            h.rewrite();
+        let mut h = History { entries: Vec::new(), known: HashSet::new(), loaded: false };
+        if let Ok(data) = storage::read_retry(&dir.join("history.bin")) {
+            h.merge(&data);
         }
         h
     }
 
+    /// If the file could not be read before, tries again. False while it is still unreadable.
+    fn ensure_loaded(&mut self) -> bool {
+        if !self.loaded {
+            if let Ok(data) = storage::read(&data_dir().join("history.bin")) {
+                self.merge(&data);
+            }
+        }
+        self.loaded
+    }
+
+    /// Puts what is on disk before what is already in memory, and compacts the file if needed.
+    fn merge(&mut self, data: &[u8]) {
+        let (mut all, truncated) = decode(data);
+        let on_disk = all.len();
+        let pending = !self.entries.is_empty();
+        all.append(&mut self.entries);
+
+        // Keep only the last occurrence of each hash (the most recent one).
+        self.known.clear();
+        for e in all.into_iter().rev() {
+            if self.known.insert(e.hash) {
+                self.entries.push(e);
+            }
+        }
+        self.entries.reverse();
+        self.loaded = true;
+        if truncated || pending || on_disk > self.entries.len() {
+            self.rewrite();
+        }
+    }
+
     fn rewrite(&self) {
-        let dir = data_dir();
-        let tmp = dir.join("history.tmp");
         let mut buf = Vec::new();
         for e in &self.entries {
             buf.extend_from_slice(&encode(e));
         }
-        if fs::write(&tmp, buf).is_ok() {
-            let _ = fs::rename(&tmp, dir.join("history.bin"));
-        }
+        let _ = storage::write(&data_dir().join("history.bin"), &buf);
     }
 
     fn append(&self, e: &Entry) {
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(data_dir().join("history.bin"))
-        {
-            let _ = f.write_all(&encode(e));
+        // while the file is unreadable, new items wait in memory for `merge`
+        if self.loaded {
+            let _ = storage::append(&data_dir().join("history.bin"), &encode(e));
         }
     }
 
     /// Records a copy. Returns `true` if the content was already in the history.
     pub fn add(&mut self, hash: u64, kind: Kind, text: String, image: Option<&[u8]>) -> bool {
+        self.ensure_loaded();
         if self.known.contains(&hash) {
+            // the image file may be missing or incomplete: this copy repairs it
+            if let Some(bytes) = image {
+                if fs::metadata(image_path(hash)).map(|m| m.len()).ok() != Some(bytes.len() as u64) {
+                    write_image(hash, bytes);
+                }
+            }
             self.touch(hash);
             return true;
         }
         if let Some(bytes) = image {
-            let _ = fs::write(image_path(hash), bytes);
+            if !write_image(hash, bytes) {
+                return false; // not recorded, so copying it again retries
+            }
         }
         let e = Entry { kind, ts: now(), hash, text: Rc::new(text) };
         self.append(&e);
@@ -163,8 +202,12 @@ impl History {
         false
     }
 
-    /// Deletes an item from the history (and its image on disk, if any).
-    pub fn remove(&mut self, hash: u64) {
+    /// Deletes an item from the history (and its image on disk, if any). Returns `false`, and
+    /// deletes nothing, while the history file is unreadable: the item would come back later.
+    pub fn remove(&mut self, hash: u64) -> bool {
+        if !self.ensure_loaded() {
+            return false;
+        }
         if let Some(pos) = self.entries.iter().position(|e| e.hash == hash) {
             let e = self.entries.remove(pos);
             self.known.remove(&hash);
@@ -173,10 +216,14 @@ impl History {
             }
             self.rewrite();
         }
+        true
     }
 
     /// Deletes everything except the hashes in `keep`. Returns how many items were removed.
     pub fn clear_except(&mut self, keep: &HashSet<u64>) -> usize {
+        if !self.ensure_loaded() {
+            return 0;
+        }
         let before = self.entries.len();
         self.entries.retain(|e| {
             if keep.contains(&e.hash) {
@@ -199,7 +246,7 @@ impl History {
 
     /// Deletes the items last used before `cutoff` that are not in `keep`. Returns how many went.
     pub fn remove_older(&mut self, cutoff: u64, keep: &HashSet<u64>) -> usize {
-        if self.count_older(cutoff, keep) == 0 {
+        if !self.ensure_loaded() || self.count_older(cutoff, keep) == 0 {
             return 0;
         }
         let stay: HashSet<u64> =
@@ -259,6 +306,50 @@ mod tests {
         h.remove(img_hash);
         assert!(!image_path(img_hash).exists());
         assert_eq!(h.entries.len(), 2);
+
+        // An image that cannot be written is not recorded, and copying it again works
+        fs::remove_dir_all(dir.join("img")).unwrap();
+        fs::write(dir.join("img"), b"in the way").unwrap();
+        let add = |h: &mut History| h.add(img_hash, Kind::Image, "[Image 2x2]".to_string(), Some(b"fake-dib-bytes"));
+        assert!(!add(&mut h));
+        assert_eq!(h.entries.len(), 2);
+        fs::remove_file(dir.join("img")).unwrap();
+        assert!(!add(&mut h));
+        assert_eq!(fs::read(image_path(img_hash)).unwrap(), b"fake-dib-bytes");
+
+        // A known image whose file is missing or incomplete is repaired by a new copy
+        fs::remove_file(image_path(img_hash)).unwrap();
+        assert!(add(&mut h));
+        assert!(image_path(img_hash).exists());
+        fs::write(image_path(img_hash), b"half").unwrap();
+        assert!(add(&mut h));
+        assert_eq!(fs::read(image_path(img_hash)).unwrap(), b"fake-dib-bytes");
+
+        // An unreadable history (here: a folder in its place) is never treated as empty
+        let (bin, aside) = (dir.join("history.bin"), dir.join("aside.bin"));
+        let original = fs::read(&bin).unwrap();
+        fs::rename(&bin, &aside).unwrap();
+        fs::create_dir(&bin).unwrap();
+        let mut h = History::load();
+        assert!(!h.loaded);
+        assert!(!h.add(text_hash("while locked"), Kind::Text, "while locked".to_string(), None));
+        assert!(!h.remove(text_hash("while locked")));
+        assert_eq!(h.clear_except(&HashSet::new()), 0);
+        assert_eq!(h.remove_older(u64::MAX, &HashSet::new()), 0);
+        fs::remove_dir(&bin).unwrap();
+        fs::rename(&aside, &bin).unwrap();
+        assert_eq!(fs::read(&bin).unwrap(), original);
+        // readable again: old and new items are merged, in memory and on disk
+        assert!(!h.add(text_hash("after"), Kind::Text, "after".to_string(), None));
+        assert_eq!(h.entries.len(), 5);
+        let texts: Vec<String> = History::load().entries.iter().map(|e| e.text.to_string()).collect();
+        assert_eq!(texts.len(), 5);
+        assert_eq!(texts[3..], ["while locked", "after"]);
+
+        // A truncated last record only loses itself
+        let data = fs::read(&bin).unwrap();
+        fs::write(&bin, &data[..data.len() - 2]).unwrap();
+        assert_eq!(History::load().entries.len(), 4);
 
         let _ = fs::remove_dir_all(&dir);
     }

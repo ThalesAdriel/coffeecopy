@@ -4,6 +4,7 @@ mod fuzzy;
 mod history;
 mod i18n;
 mod settings;
+mod storage;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -37,7 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use history::{fnv, text_hash, History, Kind};
 use settings::{
-    load_favs, save_favs, Bind, Settings, Theme, ACCENTS, CLEAN_DAYS, DEFAULT_KEYS, M_ALT, M_CTRL, M_SHIFT, M_WIN,
+    Bind, Favs, Settings, Theme, ACCENTS, CLEAN_DAYS, DEFAULT_KEYS, M_ALT, M_CTRL, M_SHIFT, M_WIN,
     THEMES,
 };
 
@@ -230,7 +231,7 @@ thread_local! {
     static APP: RefCell<App> = RefCell::new(App { last: None, ignore: None, seen_other: HashSet::new() });
     static HIST: RefCell<History> = RefCell::new(History::load());
     static SET: RefCell<Settings> = RefCell::new(Settings::load());
-    static FAVS: RefCell<HashSet<u64>> = RefCell::new(load_favs());
+    static FAVS: RefCell<Favs> = RefCell::new(Favs::load());
     /// List row -> index in HIST.entries
     static VIEW: RefCell<Vec<usize>> = RefCell::new(Vec::new());
     /// Clickable areas drawn by the last paint
@@ -389,7 +390,7 @@ fn update_settings(f: impl FnOnce(&mut Settings)) {
     });
 }
 fn is_fav(hash: u64) -> bool {
-    FAVS.with(|f| f.borrow().contains(&hash))
+    FAVS.with(|f| f.borrow().known().contains(&hash))
 }
 
 // ───────────────────────── Sound ─────────────────────────
@@ -810,9 +811,11 @@ unsafe fn run_cleanup() {
         return;
     }
     let cutoff = history::now().saturating_sub(s.cleanup_days as u64 * 86_400);
-    let keep = FAVS.with(|f| f.borrow().clone());
-    let gone = HIST.with(|hs| hs.borrow_mut().remove_older(cutoff, &keep));
-    if gone > 0 {
+    let Some(keep) = FAVS.with(|f| f.borrow_mut().complete()) else { return };
+    let before = HIST.with(|hs| hs.borrow().entries.len());
+    HIST.with(|hs| hs.borrow_mut().remove_older(cutoff, &keep));
+    // it can also grow: a history that was unreadable until now is merged in
+    if HIST.with(|hs| hs.borrow().entries.len()) != before {
         IMG_CACHE.with(|c| *c.borrow_mut() = None);
         let ui = h(&UI);
         if !ui.is_null() && IsWindowVisible(ui) != 0 && TAB.load(Relaxed) != 2 {
@@ -1042,13 +1045,7 @@ unsafe fn move_sel(delta: isize) {
 }
 
 unsafe fn toggle_fav(hash: u64) {
-    FAVS.with(|f| {
-        let mut f = f.borrow_mut();
-        if !f.remove(&hash) {
-            f.insert(hash);
-        }
-        save_favs(&f);
-    });
+    FAVS.with(|f| f.borrow_mut().toggle(hash));
     if TAB.load(Relaxed) == 1 {
         refilter_keep();
     } else {
@@ -1057,13 +1054,9 @@ unsafe fn toggle_fav(hash: u64) {
 }
 
 unsafe fn delete_entry(hash: u64) {
-    HIST.with(|hs| hs.borrow_mut().remove(hash));
-    FAVS.with(|f| {
-        let mut f = f.borrow_mut();
-        if f.remove(&hash) {
-            save_favs(&f);
-        }
-    });
+    if HIST.with(|hs| hs.borrow_mut().remove(hash)) {
+        FAVS.with(|f| f.borrow_mut().remove(hash));
+    }
     refilter_keep();
 }
 
@@ -2448,7 +2441,7 @@ unsafe fn draw_config(hdc: HDC, t: &Theme, hits: &mut Vec<(RECT, Act)>) {
         }
         _ => {
             c.label(tr("History"));
-            let (n, f) = (HIST.with(|hs| hs.borrow().entries.len()), FAVS.with(|f| f.borrow().len()));
+            let (n, f) = (HIST.with(|hs| hs.borrow().entries.len()), FAVS.with(|f| f.borrow().known().len()));
             let line = tr("{n} items in history  ·  {f} favorites").replace("{n}", &n.to_string()).replace("{f}", &f.to_string());
             txt(hdc, &line, &RECT { left: x0, top: c.y, right: x0 + cw, bottom: c.y + 26 }, SL | DT_LEFT | DT_END_ELLIPSIS, &FONT, t.text);
             c.gap(36);
@@ -2466,7 +2459,7 @@ unsafe fn draw_config(hdc: HDC, t: &Theme, hits: &mut Vec<(RECT, Act)>) {
             c.chips(&names, 4, CLEAN_DAYS.iter().position(|&d| d == s.cleanup_days), !s.cleanup, Act::CleanDays);
             c.gap(2);
             let cutoff = history::now().saturating_sub(s.cleanup_days as u64 * 86_400);
-            let favs = FAVS.with(|f| f.borrow().clone());
+            let favs = FAVS.with(|f| f.borrow().known().clone());
             let older = HIST.with(|hs| hs.borrow().count_older(cutoff, &favs));
             let note = tr("{n} items are older than this. Favorites are never deleted.").replace("{n}", &older.to_string());
             txt(hdc, &note, &RECT { left: x0, top: c.y, right: x0 + cw, bottom: c.y + 44 }, DT_WORDBREAK | DT_NOPREFIX, &FONT_S, t.dim);
@@ -2700,8 +2693,9 @@ unsafe fn do_act(act: Act, rect: RECT, x: i32) {
         }
         Act::Clear => {
             if CONFIRM_CLEAR.swap(true, Relaxed) {
-                let keep = FAVS.with(|f| f.borrow().clone());
-                HIST.with(|hs| hs.borrow_mut().clear_except(&keep));
+                if let Some(keep) = FAVS.with(|f| f.borrow_mut().complete()) {
+                    HIST.with(|hs| hs.borrow_mut().clear_except(&keep));
+                }
                 CONFIRM_CLEAR.store(false, Relaxed);
             }
         }
@@ -3841,9 +3835,8 @@ unsafe fn run_demo(out: &Path) {
     FAVS.with(|f| {
         let mut f = f.borrow_mut();
         for t in [items[2], items[9], items[12]] {
-            f.insert(text_hash(t));
+            f.toggle(text_hash(t));
         }
-        save_favs(&f);
     });
     // the media shows the app exactly as it comes out of the box
     update_settings(|s| *s = Settings::default());
