@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "coffeecopy-setup"
-version = "0.2.1+b"
+version = "0.2.2"
 dependencies = [
  "windows-sys",
 ]
