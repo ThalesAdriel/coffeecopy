@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::history::data_dir;
@@ -199,14 +199,11 @@ pub struct Favs {
 
 impl Favs {
     pub fn load() -> Self {
-        Self::load_from(&data_dir().join("favorites.txt"))
-    }
-
-    fn load_from(path: &Path) -> Self {
-        let data = storage::read_retry(path);
+        let path = data_dir().join("favorites.txt");
+        let data = storage::read_retry(&path);
         let loaded = data.is_ok();
         let set = parse_favs(&String::from_utf8_lossy(&data.unwrap_or_default()));
-        Favs { set, path: path.to_path_buf(), loaded }
+        Favs { set, path, loaded }
     }
 
     /// Everything known so far. Before deleting items in bulk, use `complete`.
@@ -352,6 +349,7 @@ pub const THEMES: [Theme; 4] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::tests::{TestDir, Unreadable};
 
     #[test]
     fn bind_roundtrip_and_invalid() {
@@ -449,20 +447,39 @@ mod tests {
 
     #[test]
     fn unreadable_favorites_are_not_replaced() {
-        let dir = std::env::temp_dir().join(format!("coffeecopy-favs-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("favorites.txt");
-        fs::create_dir_all(&path).unwrap(); // a folder in its place cannot be read
-        let mut f = Favs::load_from(&path);
-        f.toggle(1);
-        assert_eq!(f.complete(), None);
-        assert!(path.is_dir());
+        let dir = TestDir::new();
+        let path = dir.path.join("favorites.txt");
+        let mut f = Favs::load();
+        f.toggle(2);
+        f.toggle(3);
 
-        fs::remove_dir(&path).unwrap();
-        fs::write(&path, format_favs(&HashSet::from([2, 3]))).unwrap();
+        let blocked = Unreadable::new(&path);
+        let mut f = Favs::load();
+        f.toggle(1);
+        assert_eq!(f.complete(), None); // so the cleanup must not delete anything
+        drop(blocked);
+        assert_eq!(parse_favs(&fs::read_to_string(&path).unwrap()), HashSet::from([2, 3]));
+
         assert_eq!(f.complete(), Some(HashSet::from([1, 2, 3])));
         f.remove(2);
-        assert_eq!(Favs::load_from(&path).known(), &HashSet::from([1, 3]));
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(Favs::load().known(), &HashSet::from([1, 3]));
+    }
+
+    #[test]
+    fn unreadable_settings_are_not_replaced_by_the_defaults() {
+        let dir = TestDir::new();
+        let path = dir.path.join("settings.ini");
+        let mut s = Settings::load();
+        s.volume = 13;
+        s.save();
+        let blocked = Unreadable::new(&path);
+        let s = Settings::load();
+        assert_eq!(s.volume, Settings::default().volume);
+        drop(blocked);
+        s.save();
+        assert_eq!(Settings::load().volume, 13);
+        // readable again after a restart: saving works
+        Settings { volume: 14, ..Settings::load() }.save();
+        assert_eq!(Settings::load().volume, 14);
     }
 }

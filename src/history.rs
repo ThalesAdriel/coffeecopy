@@ -268,89 +268,163 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::tests::{TestDir, Unreadable};
+
+    const DIB: &[u8] = b"fake-dib-bytes";
+
+    fn add_text(h: &mut History, s: &str) -> bool {
+        h.add(text_hash(s), Kind::Text, s.to_string(), None)
+    }
+    fn add_image(h: &mut History) -> bool {
+        h.add(fnv(8, DIB), Kind::Image, "[Image 2x2]".to_string(), Some(DIB))
+    }
+    fn texts(h: &History) -> Vec<&str> {
+        h.entries.iter().map(|e| e.text.as_str()).collect()
+    }
 
     #[test]
-    fn history_add_dedup_remove_and_cleanup() {
-        let dir = std::env::temp_dir().join(format!("coffeecopy-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        std::env::set_var("COFFEECOPY_DATA", &dir);
-
+    fn repeated_copies_move_to_the_top_and_are_compacted() {
+        let _dir = TestDir::new();
         let mut h = History::load();
-        assert!(!h.add(text_hash("old"), Kind::Text, "old".to_string(), None));
-        assert!(!h.add(text_hash("old but favorite"), Kind::Text, "old but favorite".to_string(), None));
-        assert!(!h.add(text_hash("recent"), Kind::Text, "recent".to_string(), None));
-        // Duplicate copy returns true and moves item to the top (end of entries)
-        assert!(h.add(text_hash("old"), Kind::Text, "old".to_string(), None));
-        assert_eq!(h.entries.len(), 3);
-        assert_eq!(h.entries.last().unwrap().text.as_str(), "old");
+        for s in ["a", "b", "c"] {
+            assert!(!add_text(&mut h, s));
+        }
+        assert!(add_text(&mut h, "a"));
+        assert_eq!(texts(&h), ["b", "c", "a"]);
+        let size = || fs::metadata(data_dir().join("history.bin")).unwrap().len();
+        let before = size();
+        assert_eq!(texts(&History::load()), ["b", "c", "a"]);
+        assert!(size() < before); // the duplicate record is gone
+    }
 
-        // Reload compacts duplicate records in history.bin
+    #[test]
+    fn cleanup_keeps_recent_items_and_favorites() {
+        let _dir = TestDir::new();
         let mut h = History::load();
-        assert_eq!(h.entries.len(), 3);
-
-        // Set timestamps to test cleanup keeping favorites
+        for s in ["old", "favorite", "recent"] {
+            add_text(&mut h, s);
+        }
         for e in &mut h.entries {
             e.ts = if e.text.as_str() == "recent" { 5_000 } else { 100 };
         }
-        let keep: HashSet<u64> = [text_hash("old but favorite")].into_iter().collect();
+        let keep = HashSet::from([text_hash("favorite")]);
         assert_eq!(h.count_older(1_000, &keep), 1);
         assert_eq!(h.remove_older(1_000, &keep), 1);
-        assert_eq!(h.entries.len(), 2);
-        assert_eq!(h.remove_older(1_000, &keep), 0); // nothing left to remove
-        assert_eq!(History::load().entries.len(), 2); // and the file was rewritten
+        assert_eq!(h.remove_older(1_000, &keep), 0);
+        assert_eq!(texts(&History::load()), ["favorite", "recent"]);
+    }
 
-        // Image entry + remove cleans up the .dib file on disk
-        let img_hash = fnv(8, b"fake-dib-bytes");
-        assert!(!h.add(img_hash, Kind::Image, "[Image 2x2]".to_string(), Some(b"fake-dib-bytes")));
-        assert!(image_path(img_hash).exists());
-        h.remove(img_hash);
-        assert!(!image_path(img_hash).exists());
-        assert_eq!(h.entries.len(), 2);
-
-        // An image that cannot be written is not recorded, and copying it again works
-        fs::remove_dir_all(dir.join("img")).unwrap();
-        fs::write(dir.join("img"), b"in the way").unwrap();
-        let add = |h: &mut History| h.add(img_hash, Kind::Image, "[Image 2x2]".to_string(), Some(b"fake-dib-bytes"));
-        assert!(!add(&mut h));
-        assert_eq!(h.entries.len(), 2);
-        fs::remove_file(dir.join("img")).unwrap();
-        assert!(!add(&mut h));
-        assert_eq!(fs::read(image_path(img_hash)).unwrap(), b"fake-dib-bytes");
-
-        // A known image whose file is missing or incomplete is repaired by a new copy
-        fs::remove_file(image_path(img_hash)).unwrap();
-        assert!(add(&mut h));
-        assert!(image_path(img_hash).exists());
-        fs::write(image_path(img_hash), b"half").unwrap();
-        assert!(add(&mut h));
-        assert_eq!(fs::read(image_path(img_hash)).unwrap(), b"fake-dib-bytes");
-
-        // An unreadable history (here: a folder in its place) is never treated as empty
-        let (bin, aside) = (dir.join("history.bin"), dir.join("aside.bin"));
-        let original = fs::read(&bin).unwrap();
-        fs::rename(&bin, &aside).unwrap();
-        fs::create_dir(&bin).unwrap();
+    #[test]
+    fn removing_an_image_deletes_its_file() {
+        let _dir = TestDir::new();
         let mut h = History::load();
-        assert!(!h.loaded);
-        assert!(!h.add(text_hash("while locked"), Kind::Text, "while locked".to_string(), None));
+        assert!(!add_image(&mut h));
+        assert_eq!(fs::read(image_path(fnv(8, DIB))).unwrap(), DIB);
+        assert!(h.remove(fnv(8, DIB)));
+        assert!(!image_path(fnv(8, DIB)).exists());
+        assert!(History::load().entries.is_empty());
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_saved_is_not_recorded_and_can_be_copied_again() {
+        let dir = TestDir::new();
+        let mut h = History::load();
+        fs::remove_dir_all(dir.path.join("img")).unwrap();
+        fs::write(dir.path.join("img"), b"in the way").unwrap();
+        assert!(!add_image(&mut h));
+        assert!(h.entries.is_empty());
+        assert!(History::load().entries.is_empty());
+
+        fs::remove_file(dir.path.join("img")).unwrap();
+        assert!(!add_image(&mut h));
+        assert_eq!(h.entries.len(), 1);
+        assert_eq!(fs::read(image_path(fnv(8, DIB))).unwrap(), DIB);
+    }
+
+    #[test]
+    fn a_new_copy_repairs_a_missing_or_incomplete_image() {
+        let _dir = TestDir::new();
+        let path = image_path(fnv(8, DIB));
+        let mut h = History::load();
+        add_image(&mut h);
+        fs::remove_file(&path).unwrap();
+        assert!(add_image(&mut h));
+        assert_eq!(fs::read(&path).unwrap(), DIB);
+        fs::write(&path, b"half").unwrap();
+        assert!(add_image(&mut h));
+        assert_eq!(fs::read(&path).unwrap(), DIB);
+        assert_eq!(h.entries.len(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_history_is_never_overwritten() {
+        let dir = TestDir::new();
+        let bin = dir.path.join("history.bin");
+        let mut h = History::load();
+        for i in 0..50 {
+            add_text(&mut h, &format!("item {i}"));
+        }
+        let original = fs::read(&bin).unwrap();
+
+        let blocked = Unreadable::new(&bin);
+        let mut h = History::load();
+        assert!(!add_text(&mut h, "while locked"));
         assert!(!h.remove(text_hash("while locked")));
         assert_eq!(h.clear_except(&HashSet::new()), 0);
         assert_eq!(h.remove_older(u64::MAX, &HashSet::new()), 0);
-        fs::remove_dir(&bin).unwrap();
-        fs::rename(&aside, &bin).unwrap();
+        assert_eq!(texts(&h), ["while locked"]); // still usable meanwhile
+        drop(blocked);
         assert_eq!(fs::read(&bin).unwrap(), original);
+
         // readable again: old and new items are merged, in memory and on disk
-        assert!(!h.add(text_hash("after"), Kind::Text, "after".to_string(), None));
-        assert_eq!(h.entries.len(), 5);
-        let texts: Vec<String> = History::load().entries.iter().map(|e| e.text.to_string()).collect();
-        assert_eq!(texts.len(), 5);
-        assert_eq!(texts[3..], ["while locked", "after"]);
+        add_text(&mut h, "after");
+        for list in [texts(&h), texts(&History::load())] {
+            assert_eq!(list.len(), 52);
+            assert_eq!(list[0], "item 0");
+            assert_eq!(list[50..], ["while locked", "after"]);
+        }
+    }
 
-        // A truncated last record only loses itself
+    /// The bug as it happened: the file is locked when the app starts, then one item is deleted.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_history_survives_startup_and_a_delete() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = TestDir::new();
+        let mut h = History::load();
+        for i in 0..50 {
+            add_text(&mut h, &format!("item {i}"));
+        }
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(dir.path.join("history.bin")).unwrap();
+        let mut h = History::load();
+        assert!(h.entries.is_empty());
+        drop(lock);
+        add_text(&mut h, "new");
+        assert!(h.remove(text_hash("new")));
+        assert_eq!(History::load().entries.len(), 50);
+    }
+
+    /// Cut anywhere (power loss), the file only loses the record that was cut.
+    #[test]
+    fn a_truncated_file_keeps_every_complete_record() {
+        let dir = TestDir::new();
+        let bin = dir.path.join("history.bin");
+        let mut h = History::load();
+        let mut ends = Vec::new();
+        for s in ["one", "two", "três"] {
+            add_text(&mut h, s);
+            ends.push(fs::metadata(&bin).unwrap().len() as usize);
+        }
         let data = fs::read(&bin).unwrap();
-        fs::write(&bin, &data[..data.len() - 2]).unwrap();
-        assert_eq!(History::load().entries.len(), 4);
-
-        let _ = fs::remove_dir_all(&dir);
+        for cut in 0..=data.len() {
+            let whole = ends.iter().filter(|&&e| e <= cut).count();
+            let (entries, truncated) = decode(&data[..cut]);
+            assert_eq!(entries.len(), whole, "cut at {cut}");
+            assert_eq!(truncated, cut != 0 && !ends.contains(&cut), "cut at {cut}");
+        }
+        fs::write(&bin, &data[..data.len() - 1]).unwrap();
+        let mut h = History::load();
+        add_text(&mut h, "next");
+        assert_eq!(texts(&History::load()), ["one", "two", "next"]);
     }
 }
