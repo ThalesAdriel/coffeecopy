@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod dib;
 mod fuzzy;
 mod history;
 mod i18n;
@@ -665,7 +666,7 @@ unsafe fn read_clipboard(hwnd: HWND) -> Option<Clip> {
     }
     if out.is_none() && IsClipboardFormatAvailable(CF_DIB) != 0 {
         if let Some(b) = grab(CF_DIB) {
-            if b.len() >= 40 {
+            if dib::parse(&b).is_some() {
                 out = Some(Clip::Image(b));
             }
         }
@@ -679,18 +680,12 @@ unsafe fn read_clipboard(hwnd: HWND) -> Option<Clip> {
     out
 }
 
-fn dib_size(b: &[u8]) -> (i32, i32) {
-    let w = i32::from_le_bytes(b[4..8].try_into().unwrap());
-    let hh = i32::from_le_bytes(b[8..12].try_into().unwrap());
-    (w, hh.abs())
-}
-
 unsafe fn on_clipboard(hwnd: HWND) {
     let Some(clip) = read_clipboard(hwnd) else { return };
     let (hash, kind, text, image): (u64, Kind, String, Option<Vec<u8>>) = match clip {
         Clip::Text(s) => (text_hash(&s), Kind::Text, s, None),
         Clip::Image(b) => {
-            let (w, hh) = dib_size(&b);
+            let Some(dib::Dib { width: w, height: hh, .. }) = dib::parse(&b) else { return };
             (fnv(CF_DIB, &b), Kind::Image, format!("[Image {w}x{hh}]"), Some(b))
         }
         Clip::Other(hh) => (hh, Kind::Text, String::new(), None),
@@ -2160,20 +2155,7 @@ unsafe fn draw_preview(hdc: HDC, t: &Theme, bars: bool, content: bool) {
             });
             let cache = IMG_CACHE.with(|c| c.borrow().as_ref().map(|x| x.1.clone()));
             let Some(b) = cache else { return };
-            if b.len() < 40 {
-                return;
-            }
-            let bi_size = u32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-            let bpp = u16::from_le_bytes(b[14..16].try_into().unwrap()) as u32;
-            let comp = u32::from_le_bytes(b[16..20].try_into().unwrap());
-            let clr_used = u32::from_le_bytes(b[32..36].try_into().unwrap());
-            let ncolors = if clr_used > 0 { clr_used } else if bpp <= 8 { 1 << bpp } else { 0 } as usize;
-            let extra = if comp == 3 && bi_size == 40 { 12 } else { 0 };
-            let off = bi_size + extra + ncolors * 4;
-            let (w, hh) = dib_size(&b);
-            if off >= b.len() || w <= 0 || hh <= 0 {
-                return;
-            }
+            let Some(dib::Dib { width: w, height: hh, offset: off }) = dib::parse(&b) else { return };
             let aw = (r.right - r.left - 28) as f64;
             let ah = (r.bottom - r.top - 28) as f64;
             let sc = (aw / w as f64).min(ah / hh as f64).min(1.0);
