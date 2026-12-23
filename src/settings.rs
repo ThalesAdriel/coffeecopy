@@ -2,8 +2,14 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::history::data_dir;
+use crate::storage;
+
+/// false when settings.ini exists but could not be read: saving would replace it with the defaults.
+static SETTINGS_READABLE: AtomicBool = AtomicBool::new(true);
 
 /// Modifier bits of a key binding.
 pub const M_CTRL: u8 = 1;
@@ -161,15 +167,17 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        match fs::read_to_string(data_dir().join("settings.ini")) {
-            Ok(txt) => Self::parse(&txt),
-            Err(_) => Settings::default(),
-        }
+        let data = storage::read_retry(&data_dir().join("settings.ini"));
+        SETTINGS_READABLE.store(data.is_ok(), Relaxed);
+        Self::parse(&String::from_utf8_lossy(&data.unwrap_or_default()))
     }
 
     pub fn save(&self) {
+        if !SETTINGS_READABLE.load(Relaxed) {
+            return;
+        }
         let _ = fs::create_dir_all(data_dir());
-        let _ = fs::write(data_dir().join("settings.ini"), self.format());
+        let _ = storage::write(&data_dir().join("settings.ini"), self.format().as_bytes());
     }
 }
 
@@ -181,13 +189,65 @@ pub fn format_favs(f: &HashSet<u64>) -> String {
     f.iter().map(|h| format!("{h:016x}\n")).collect()
 }
 
-pub fn load_favs() -> HashSet<u64> {
-    parse_favs(&fs::read_to_string(data_dir().join("favorites.txt")).unwrap_or_default())
+/// The favorites (favorites.txt).
+pub struct Favs {
+    set: HashSet<u64>,
+    path: PathBuf,
+    /// false when the file exists but could not be read (it must not be replaced then)
+    loaded: bool,
 }
 
-pub fn save_favs(f: &HashSet<u64>) {
-    let _ = fs::create_dir_all(data_dir());
-    let _ = fs::write(data_dir().join("favorites.txt"), format_favs(f));
+impl Favs {
+    pub fn load() -> Self {
+        Self::load_from(&data_dir().join("favorites.txt"))
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let data = storage::read_retry(path);
+        let loaded = data.is_ok();
+        let set = parse_favs(&String::from_utf8_lossy(&data.unwrap_or_default()));
+        Favs { set, path: path.to_path_buf(), loaded }
+    }
+
+    /// Everything known so far. Before deleting items in bulk, use `complete`.
+    pub fn known(&self) -> &HashSet<u64> {
+        &self.set
+    }
+
+    /// The favorites, or `None` while the file is unreadable (then nobody knows what to keep).
+    pub fn complete(&mut self) -> Option<HashSet<u64>> {
+        if !self.loaded {
+            let data = storage::read(&self.path).ok()?;
+            self.set.extend(parse_favs(&String::from_utf8_lossy(&data)));
+            self.loaded = true;
+            self.save();
+        }
+        Some(self.set.clone())
+    }
+
+    pub fn toggle(&mut self, hash: u64) {
+        self.complete();
+        if !self.set.remove(&hash) {
+            self.set.insert(hash);
+        }
+        self.save();
+    }
+
+    pub fn remove(&mut self, hash: u64) {
+        self.complete();
+        if self.set.remove(&hash) {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        if self.loaded {
+            if let Some(dir) = self.path.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            let _ = storage::write(&self.path, format_favs(&self.set).as_bytes());
+        }
+    }
 }
 
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
@@ -385,5 +445,24 @@ mod tests {
         let orig: HashSet<u64> = [0x0123_4567_89ab_cdef, 0, u64::MAX].into_iter().collect();
         let txt = format!("{}not-hex\n\n", format_favs(&orig));
         assert_eq!(parse_favs(&txt), orig);
+    }
+
+    #[test]
+    fn unreadable_favorites_are_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("coffeecopy-favs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("favorites.txt");
+        fs::create_dir_all(&path).unwrap(); // a folder in its place cannot be read
+        let mut f = Favs::load_from(&path);
+        f.toggle(1);
+        assert_eq!(f.complete(), None);
+        assert!(path.is_dir());
+
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, format_favs(&HashSet::from([2, 3]))).unwrap();
+        assert_eq!(f.complete(), Some(HashSet::from([1, 2, 3])));
+        f.remove(2);
+        assert_eq!(Favs::load_from(&path).known(), &HashSet::from([1, 3]));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
