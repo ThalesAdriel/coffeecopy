@@ -2221,14 +2221,83 @@ unsafe fn draw_preview(hdc: HDC, t: &Theme, bars: bool, content: bool) {
     }
 }
 
+// Material 3 slider (logical px): a thick track cut around a thin bar handle, and a dot at the end.
+const SLIDER_TRACK: f32 = 16.0;
+const SLIDER_HANDLE_H: f32 = 44.0;
+const SLIDER_HANDLE_W: f32 = 4.0;
+const SLIDER_HANDLE_W_PRESSED: f32 = 2.0;
+const SLIDER_GAP: f32 = 6.0;
+const SLIDER_INNER_R: f32 = 2.0;
+const SLIDER_STOP: f32 = 4.0;
+
+/// Horizontal spans (x0, x1) of each part of a slider, `None` when there is no room for it.
+#[derive(Debug, PartialEq)]
+struct SliderParts {
+    active: Option<(f32, f32)>,
+    inactive: Option<(f32, f32)>,
+    handle: (f32, f32),
+    stop: Option<(f32, f32)>,
+}
+
+fn slider_parts(left: f32, right: f32, frac: f32, pressed: bool) -> SliderParts {
+    let x = left + (right - left) * frac.clamp(0.0, 1.0);
+    let half = if pressed { SLIDER_HANDLE_W_PRESSED } else { SLIDER_HANDLE_W } / 2.0;
+    let span = |a: f32, b: f32| (b - a >= 1.0).then_some((a, b));
+    let inactive = span(x + half + SLIDER_GAP, right);
+    // the dot is centered in the round end of the track
+    let stop = (right - (SLIDER_TRACK + SLIDER_STOP) / 2.0, right - (SLIDER_TRACK - SLIDER_STOP) / 2.0);
+    SliderParts {
+        active: span(left, x - half - SLIDER_GAP),
+        inactive,
+        handle: (x - half, x + half),
+        stop: inactive.filter(|i| i.0 + SLIDER_INNER_R <= stop.0).map(|_| stop),
+    }
+}
+
+/// A bar centered on `cy`, `hh` tall, with one corner radius for each side.
+unsafe fn bar(hdc: HDC, (x0, x1): (f32, f32), cy: f32, hh: f32, (rl, rr): (f32, f32), color: u32) {
+    aa_fill(hdc, color, |g, br, s| {
+        let max = (x1 - x0).min(hh) / 2.0;
+        let (dl, dr) = (rl.min(max) * 2.0 * s, rr.min(max) * 2.0 * s);
+        let (l, r, t, b) = (x0 * s, x1 * s, (cy - hh / 2.0) * s, (cy + hh / 2.0) * s);
+        let mut p: *mut GpPath = null_mut();
+        GdipCreatePath(FillModeAlternate, &mut p);
+        GdipAddPathArc(p, l, t, dl, dl, 180.0, 90.0);
+        GdipAddPathArc(p, r - dr, t, dr, dr, 270.0, 90.0);
+        GdipAddPathArc(p, r - dr, b - dr, dr, dr, 0.0, 90.0);
+        GdipAddPathArc(p, l, b - dl, dl, dl, 90.0, 90.0);
+        GdipClosePathFigure(p);
+        GdipFillPath(g, br, p);
+        GdipDeletePath(p);
+    });
+}
+
+/// The slider's number in `DRAG`.
+fn slider_id(act: Act) -> isize {
+    match act { Act::Opacity => 0, Act::Volume => 1, Act::Duration => 2, _ => 4 }
+}
+
 unsafe fn slider(hdc: HDC, t: &Theme, track: &RECT, frac: f64, label: &str, hits: &mut Vec<(RECT, Act)>, act: Act) {
-    let cy = (track.top + track.bottom) / 2;
-    rrect(hdc, &RECT { left: track.left, top: cy - 3, right: track.right, bottom: cy + 3 }, 6, t.track);
-    let kx = track.left + ((track.right - track.left) as f64 * frac) as i32;
-    rrect(hdc, &RECT { left: track.left, top: cy - 3, right: kx, bottom: cy + 3 }, 6, t.accent);
-    circle(hdc, kx, cy, 10, t.knob);
+    let mid = (track.top + track.bottom) / 2;
+    let cy = mid as f32;
+    let pressed = DRAG.load(Relaxed) == slider_id(act);
+    let p = slider_parts(track.left as f32, track.right as f32, frac as f32, pressed);
+    let round = SLIDER_TRACK / 2.0;
+    if let Some(x) = p.active {
+        bar(hdc, x, cy, SLIDER_TRACK, (round, SLIDER_INNER_R), t.accent);
+    }
+    if let Some(x) = p.inactive {
+        let soft = mix_color(t.bg, t.accent, if t.light { 0.22 } else { 0.32 });
+        bar(hdc, x, cy, SLIDER_TRACK, (SLIDER_INNER_R, round), soft);
+    }
+    if let Some(x) = p.stop {
+        bar(hdc, x, cy, SLIDER_STOP, (SLIDER_STOP, SLIDER_STOP), t.accent);
+    }
+    bar(hdc, p.handle, cy, SLIDER_HANDLE_H, (SLIDER_HANDLE_W, SLIDER_HANDLE_W), t.accent);
     txt(hdc, label, &RECT { left: track.right + 16, top: track.top, right: track.right + 120, bottom: track.bottom }, SL | DT_LEFT, &FONT_B, t.text);
-    hits.push((*track, act));
+    // as tall as the handle (`hit_at` adds 4 on each side); same left and right as the track for `drag_to`
+    let reach = SLIDER_HANDLE_H as i32 / 2 - 4;
+    hits.push((RECT { top: mid - reach, bottom: mid + reach, ..*track }, act));
 }
 
 /// On/off switch in a column that starts at `x` and is `w` wide.
@@ -2396,7 +2465,7 @@ unsafe fn draw_config(hdc: HDC, t: &Theme, hits: &mut Vec<(RECT, Act)>) {
             c.label(tr("Animation effects"));
             c.toggle(tr("Animate opening, closing and tabs"), s.anim, Act::Anim);
             c.chips(&[tr("Fade"), tr("Slide up"), tr("Slide down")], 3, Some(s.anim_style), !s.anim, Act::AnimStyle);
-            c.gap(2);
+            c.gap(8);
             c.slider((s.anim_ms as f64 - 80.0) / 420.0, &format!("{} ms", s.anim_ms), Act::Duration);
         }
         2 => {
@@ -2729,7 +2798,7 @@ unsafe fn do_act(act: Act, rect: RECT, x: i32) {
             }
         }
         Act::Opacity | Act::Volume | Act::Duration | Act::Radius => {
-            DRAG.store(match act { Act::Opacity => 0, Act::Volume => 1, Act::Duration => 2, _ => 4 }, Relaxed);
+            DRAG.store(slider_id(act), Relaxed);
             SetCapture(h(&UI));
             drag_to(act, rect, x);
         }
@@ -2937,6 +3006,7 @@ unsafe extern "system" fn ui_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     invalidate_list(); // thumb goes back to its normal color
                 } else {
                     update_settings(|_| {}); // saves opacity/volume/duration
+                    InvalidateRect(hwnd, null(), 0); // the handle goes back to its normal width
                 }
             }
             0
@@ -4175,6 +4245,36 @@ mod tests {
         right.store(true, Relaxed);
         assert!(win_v_pressed(false, confirmed_win(&right, true), false));
         assert!(!win_v_pressed(false, confirmed_win(&right, true), true));
+    }
+
+    #[test]
+    fn slider_parts_keep_the_gap_around_the_handle() {
+        let p = slider_parts(100.0, 300.0, 0.5, false);
+        assert_eq!(p.active, Some((100.0, 192.0)));
+        assert_eq!(p.handle, (198.0, 202.0));
+        assert_eq!(p.inactive, Some((208.0, 300.0)));
+        assert_eq!(p.stop, Some((290.0, 294.0)));
+        // pressed: a thinner handle, with the same gap
+        let p = slider_parts(100.0, 300.0, 0.5, true);
+        assert_eq!((p.active, p.handle, p.inactive), (Some((100.0, 193.0)), (199.0, 201.0), Some((207.0, 300.0))));
+    }
+
+    #[test]
+    fn slider_parts_disappear_at_the_ends() {
+        let p = slider_parts(100.0, 300.0, 0.0, false);
+        assert_eq!((p.active, p.handle), (None, (98.0, 102.0)));
+        assert!(p.stop.is_some());
+        let p = slider_parts(100.0, 300.0, 1.0, false);
+        assert_eq!((p.inactive, p.stop, p.handle), (None, None, (298.0, 302.0)));
+        // the dot never sticks out of a short track
+        for i in 0..=1000 {
+            let p = slider_parts(100.0, 300.0, i as f32 / 1000.0, false);
+            if let Some(stop) = p.stop {
+                assert!(p.inactive.unwrap().0 < stop.0);
+            }
+        }
+        // out of range values stay on the track
+        assert_eq!(slider_parts(100.0, 300.0, 2.0, false), slider_parts(100.0, 300.0, 1.0, false));
     }
 
     #[test]
